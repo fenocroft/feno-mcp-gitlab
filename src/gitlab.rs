@@ -737,9 +737,12 @@ impl feno_plugin_sdk::events::Sep3415EventSource for GitLab {
             return Ok(EventsPollPage::bootstrap(c));
         };
         let watermark = codec.decode(cursor)?;
-        let since = chrono::DateTime::from_timestamp_millis(watermark.ts_ms as i64)
-            .ok_or(Sep3415Error::InvalidCursor)?
-            .to_rfc3339();
+        let since = time::OffsetDateTime::from_unix_timestamp_nanos(
+            i128::from(watermark.ts_ms as i64) * 1_000_000,
+        )
+        .map_err(|_| Sep3415Error::InvalidCursor)?
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| Sep3415Error::InvalidCursor)?;
         let path = format!("projects/{p}/{kind}");
         let url = self
             .base
@@ -830,9 +833,10 @@ impl feno_plugin_sdk::events::Sep3415EventSource for GitLab {
                 }
             }
             let stamp = s(item, "updated_at");
-            let Some(ts) = chrono::DateTime::parse_from_rfc3339(stamp)
-                .ok()
-                .map(|t| t.timestamp_millis() as u64)
+            let Some(ts) =
+                time::OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339)
+                    .ok()
+                    .map(|t| t.unix_timestamp_nanos().div_euclid(1_000_000) as u64)
             else {
                 continue;
             };
@@ -1136,6 +1140,37 @@ mod tests {
             .unwrap();
         assert!(not_modified.events.is_empty());
         assert_eq!(not_modified.cursor.as_deref(), Some(next.as_str()));
+    }
+
+    #[tokio::test]
+    async fn poll_preserves_millisecond_watermarks_and_timezone_offsets() {
+        use feno_plugin_sdk::events::{CursorCodec, Sep3415EventSource};
+        use sha2::{Digest, Sha256};
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("updated_after", "2025-01-01T00:00:00.123Z"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id":7,"updated_at":"2025-01-01T01:00:00.456789+01:00"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GitLab::new(&server.uri(), "synthetic".into()).unwrap();
+        let args = json!({"repo":"group/project"});
+        let codec = CursorCodec::new(Sha256::digest(b"synthetic"))
+            .unwrap()
+            .scoped(format!("issue.updated:{args}"));
+        let cursor = codec.encode(1_735_689_600_123, "").unwrap();
+        let page = client
+            .poll_events("issue.updated", &args, Some(&cursor), None, 30)
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(
+            codec.decode(page.cursor.as_deref().unwrap()).unwrap().ts_ms,
+            1_735_689_600_456
+        );
     }
 
     #[tokio::test]
